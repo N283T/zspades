@@ -1,5 +1,7 @@
 # zspades
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25615869.svg)](https://doi.org/10.5281/zenodo.25615869)
+
 Clean-room pure-Zig 0.17.1 multi-k de Bruijn graph genome assembler inspired by
 published SPAdes, Quake, Bcalm2, Cuttlefish 2, and exSPAnder algorithms.
 **MIT licensed; zero GPL code copied from upstream SPAdes.**
