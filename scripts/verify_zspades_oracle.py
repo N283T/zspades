@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent verification & benchmark suite for zspades.
 
-Simulates Illumina paired-end datasets on 50-200 kb genomes with:
+Simulates Illumina paired-end datasets on 50-500 kb genomes with:
   - exact direct and inverted repeats (40-300 bp)
   - minority SNP branches (bubble collapse test)
   - 0.5-1.0% substitution errors with realistic Phred qualities
@@ -604,6 +604,20 @@ def main() -> int:
                 k_spec="21,55,77,101",
                 n_snps=0,
                 check_determinism=False,
+            ),
+            dict(
+                name="500kb_bacterial_stress",
+                seed=505,
+                genome_len=500_000,
+                repeats=[(60, False), (150, True), (240, False), (320, True)],
+                coverage=40.0,
+                read_len=150,
+                insert_mean=550,
+                insert_sd=40,
+                err_rate=0.008,
+                k_spec="21,33,55",
+                n_snps=15,
+                check_determinism=True,
             ),
         ]
 

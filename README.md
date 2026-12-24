@@ -60,6 +60,35 @@ zspades stats out_dir/scaffolds.fasta --json
 Optional flags for `assemble`: `--no-correct`, `--no-scaffold`, `--min-cov N`,
 `--min-contig N`, `--emit-corrected`, `-s/--se <single.fq.gz>`, `--pe1`/`--pe2`.
 
+## Why Multi-Threaded CPU (Not GPU) for cDBG Assembly
+
+`zspades` intentionally targets **multi-threaded CPU** (64-way sharded
+open-addressing hash tables over 2-bit packed canonical k-mers with lock-free
+parallel unitig compaction) rather than GPU offload:
+
+- **Hash-table & pointer-bound random access**: Spectral k-mer counting, error
+  correction, and compacted de Bruijn graph (cDBG) construction perform random
+  lookups/insertions into dynamic open-addressing `KmerMap` tables rather than
+  dense, coalesced tensor operations.
+- **Branch-divergent irregular traversal**: Unitig compaction, bidirected
+  strand orientation flips, tip clipping, bubble collapsing, and
+  exSPAnder-inspired paired-end path walking branch heavily on local graph
+  topology (in/out degrees, coverage ratios, anchor uniqueness), causing severe
+  warp/SIMT divergence on GPUs.
+- **Dynamic compaction & mutation**: Simplification iteratively inserts,
+  merges, and deletes variable-length unitig sequences and adjacency lists
+  (`std.ArrayList`), which fits CPU cache hierarchies and allocators cleanly
+  without fixed-size GPU buffer reallocation or host/device synchronization.
+- **Sub-second to few-second host runtimes**: For 50 kb–500 kb target genomes,
+  8-thread CPU assembly completes in `0.66 s–7.98 s` (`3.19×` scaling from 1 to
+  8 threads on 500 kb). Host-device PCIe/buffer transfer and kernel launch
+  overhead would negate much of any potential GPU speedup on k-mer scanning.
+
+Note: the current implementation uses scalar multi-threaded Zig code without
+explicit `@Vector` SIMD intrinsics. Future throughput gains on CPU are most
+promising via SIMD-accelerated base scanning/batch hashing or minimizer-sharded
+disk-backed super-k-mer counting rather than GPU offloading.
+
 ## Verified Benchmark Results (macOS ARM64, ReleaseFast)
 
 Measured with `uv run scripts/verify_zspades_oracle.py` (gzipped simulated
@@ -67,17 +96,19 @@ Illumina FR paired-end reads, 125–150 bp, Phred Q34–40 true / Q12–22 error
 
 | Scenario | k | Cov | Err% | ErrRed% | GF% | Mis | Scaf | N50 | RepRes | GFA (S/L) | Det (1v8) | Reads/s | Mbp/s | Peak RSS |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|
-| `50kb_dir_inv_repeats` | 21,33,55 | 40x | 0.5% | 99.12% (88/9981) | 99.942% | 0 | 1 | 49971 | 2 | 7/8 (ok) | PASS | 24151 | 3.02 | 147.0 MB |
-| `100kb_snps_1pct_err` | 21,33,55 | 40x | 1.0% | 99.66% (135/40012) | 99.983% | 0 | 1 | 99983 | 3 | 10/12 (ok) | PASS | 28942 | 3.62 | 260.4 MB |
-| `200kb_50x_repeats` | 21,33,55 | 50x | 0.8% | 99.88% (96/80039) | 99.951% | 0 | 1 | 199903 | 2 | 7/8 (ok) | - | 23147 | 3.47 | 437.0 MB |
-| `50kb_largek_101` | 21,55,77,101 | 40x | 0.5% | 99.99% (1/10014) | 99.958% | 0 | 1 | 49979 | 0 | 1/0 (ok) | - | 15418 | 2.31 | 184.1 MB |
+| `50kb_dir_inv_repeats` | 21,33,55 | 40x | 0.5% | 99.12% (88/9981) | 99.942% | 0 | 1 | 49971 | 2 | 7/8 (ok) | PASS | 24254 | 3.03 | 147.3 MB |
+| `100kb_snps_1pct_err` | 21,33,55 | 40x | 1.0% | 99.66% (135/40012) | 99.983% | 0 | 1 | 99983 | 3 | 10/12 (ok) | PASS | 32264 | 4.03 | 260.1 MB |
+| `200kb_50x_repeats` | 21,33,55 | 50x | 0.8% | 99.88% (96/80039) | 99.951% | 0 | 1 | 199903 | 2 | 7/8 (ok) | - | 23304 | 3.50 | 458.7 MB |
+| `50kb_largek_101` | 21,55,77,101 | 40x | 0.5% | 99.99% (1/10014) | 99.958% | 0 | 1 | 49979 | 0 | 1/0 (ok) | - | 15423 | 2.31 | 182.8 MB |
+| `500kb_bacterial_stress` | 21,33,55 | 40x | 0.8% | 99.95% (78/159275) | 99.988% | 0 | 1 | 499940 | 4 | 13/16 (ok) | PASS | 16708 | 2.51 | 784.4 MB |
 
 Details:
-- `50kb_dir_inv_repeats`: `elapsed(t8)=0.662s`, `elapsed(t1)=1.404s`, `insert=480.0+/-34.1 bp`, 40/120/240 bp direct+inverted repeats resolved cleanly.
-- `100kb_snps_1pct_err`: `elapsed(t8)=1.106s`, `elapsed(t1)=3.022s`, `insert=520.0+/-40.0 bp`, `tips_clipped=3`, `bubbles_collapsed=3`.
-- `200kb_50x_repeats`: `elapsed(t8)=2.880s`, `insert=550.0+/-40.0 bp`, 45/150/300 bp direct+inverted repeats resolved cleanly.
-- `50kb_largek_101`: `elapsed(t8)=0.865s`, `insert=450.0+/-29.6 bp`, 80 bp exact repeat collapsed inside the `k=101` cDBG (`1/0` GFA).
-- All 4 scenarios: **>99.1% error reduction**, **>99.94% genome fraction**, **0 misassemblies**, **valid GFA v1.0**, and **bit-identical 1 vs 8 thread determinism**.
+- `50kb_dir_inv_repeats`: `elapsed(t8)=0.660s`, `elapsed(t1)=1.340s`, `insert=480.0+/-34.1 bp`, `tips_clipped=0`, `bubbles_collapsed=0`, 40/120/240 bp direct+inverted repeats resolved cleanly.
+- `100kb_snps_1pct_err`: `elapsed(t8)=0.992s`, `elapsed(t1)=2.865s`, `insert=520.0+/-40.0 bp`, `tips_clipped=3`, `bubbles_collapsed=3`.
+- `200kb_50x_repeats`: `elapsed(t8)=2.861s`, `insert=550.0+/-40.0 bp`, `tips_clipped=0`, `bubbles_collapsed=0`, 45/150/300 bp direct+inverted repeats resolved cleanly.
+- `50kb_largek_101`: `elapsed(t8)=0.865s`, `insert=450.0+/-29.6 bp`, `tips_clipped=0`, `bubbles_collapsed=0`, 80 bp exact repeat collapsed inside the `k=101` cDBG (`1/0` GFA).
+- `500kb_bacterial_stress`: `elapsed(t8)=7.980s`, `elapsed(t1)=25.471s` (`3.19×` 1→8 thread speedup), `insert=550.0+/-40.0 bp`, `tips_clipped=0`, `bubbles_collapsed=0`, 60/150/240/320 bp direct+inverted repeats resolved (`4` repeats resolved, `13/16` valid GFA v1.0, `Scaf=1`, `N50=499940`, 15 planted minority SNPs).
+- All 5 scenarios: **>99.1% error reduction**, **>99.94% genome fraction**, **0 misassemblies**, **Scaf=1**, **valid GFA v1.0**, and **bit-identical 1 vs 8 thread determinism** on every scenario tested (`50kb`, `100kb`, `500kb`).
 
 ## Lean 4 Formal Verification
 
@@ -103,13 +134,19 @@ only `[propext]` or `[propext, Quot.sound]`):
 - **Error model**: Spectral error correction handles single-base substitution
   errors (Illumina-style) and does not correct indels or long-read homopolymer
   errors.
-- **Peak memory**: Thread-local sharded hash maps keep 200 kb @ 50x multi-k
-  assembly at ~437 MB Peak RSS; all 3 multi-k passes currently hold full
-  corrected reads in memory.
-- **Benchmark scope**: Verified on simulated random genomes with planted exact
-  repeats, minority SNP bubbles, and synthetic substitution errors; real
-  empirical isolates (GC bias, adapters, PCR duplicates, structural variants,
-  and plasmid copy-number variation) were not benchmarked in this suite.
+- **Peak memory**: Thread-local sharded hash maps keep 200 kb @ 50x at ~459 MB
+  and 500 kb @ 40x at ~784 MB Peak RSS; all 3 multi-k passes currently hold
+  full corrected reads in memory.
+- **Benchmark scope & real-data caveats**: Verified on simulated random genomes
+  with planted exact repeats, minority SNP alleles, and synthetic substitution
+  errors only. **Not yet benchmarked against the upstream SPAdes binary or on
+  real *E. coli* / empirical bacterial FASTQ datasets**, which exhibit GC bias,
+  adapter contamination, PCR duplicates, coverage dropouts, structural variants,
+  and plasmid copy-number variation. Note also that in `500kb_bacterial_stress`
+  (0.8% error, 12% minority SNP alleles), the spectral error corrector cleaned
+  nearly all SNP/error branches prior to graph building (`tips_clipped=0`,
+  `bubbles_collapsed=0`), whereas `100kb_snps_1pct_err` exercised graph-level
+  simplification (`tips_clipped=3`, `bubbles_collapsed=3`).
 
 ## License
 
